@@ -1,9 +1,14 @@
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
 
+#define STD_OFF_BITS 6
+#define EXTD_OFF_BITS 11
 #define MIN(X, Y) (((X) < (Y)) ? (X) : (Y))
 
 unsigned short xor_table[] = {
@@ -2741,35 +2746,34 @@ unsigned short xor_table[] = {
 };
 
 typedef struct {
-    int ref;
-    int xor_val;
+	int ref;
+	int xor_val;
 } xor_lut;
 
-typedef struct {
-    int bits;
-    char* state;
-} cost_state;
 
 typedef struct {
-    unsigned short best_off;
-    unsigned short best_cost;
+	unsigned short best_off;
+	unsigned short best_cost;
 } best_offset;
 
 typedef struct {
-    unsigned short off;
-    unsigned short cost;
-} costs_type;
-
-typedef struct {
-    char* cmd;
-    unsigned short val1;
-    unsigned short val2;
+	int cmd;
+	unsigned short val1;
+	unsigned short val2;
 } macroblock_cmd;
 
-#define LEN_SHORT_ARR(arr) (sizeof(arr)/sizeof(unsigned short))
+enum {
+	CMD_RAW,
+	CMD_LZ,
+	CMD_XOR,
+	CMD_CHANGE_OFFSET,
+	CMD_NEW_OFFSET,
+};
 
-xor_lut* xor_lookup = NULL;
-unsigned short history[2048] = {0};
+#define LEN_SHORT_ARR(arr) (sizeof(arr)/sizeof(unsigned short))
+#define BLOCK_SIZE 2048
+xor_lut xor_lookup[65536];
+unsigned short history[BLOCK_SIZE] = { 0 };
 unsigned int num_block = 0;
 unsigned int history_len = 0;
 
@@ -2777,138 +2781,131 @@ unsigned int history_len = 0;
 unsigned short* data_bytes = NULL;
 unsigned int data_bytes_len = 0;
 
+#define DEFAULT_RAW_LUT_VALUE			16
+
 unsigned short xor_increment[] = {
-    0, 4, 0x14, 0x54, 0x154, 0x554, 0x1554, 0x5554
+	0, 4, 0x14, 0x54, 0x154, 0x554, 0x1554, 0x5554
 };
 
 void build_xor_lut()
 {
-    int i = 0;
+	int i = 0;
 
-    xor_lookup = (xor_lut*)calloc(sizeof(xor_lut), 65536);
-
-    for (i=0;i<65536;i++)
-    {
-        xor_lookup[i].ref = -1;
-        xor_lookup[i].xor_val = -1;
-    }
-    for (i=0;i<LEN_SHORT_ARR(xor_table);i++)
-    {
-        int idx_bits;
-        unsigned short xor_val = xor_table[i];
-        for (idx_bits=0;idx_bits<8;idx_bits++)
-        {
-            int start = xor_increment[idx_bits];
-            int end = xor_increment[idx_bits] + (1 << ((idx_bits + 1) << 1));
-            if (start <= i && i < end)
-            {
-                int idx_val = i - start;
-                xor_lookup[xor_val].ref = idx_bits;
-                xor_lookup[xor_val].xor_val = idx_val;
-                break;
-            }
-        }
-    }
+	for (i = 0; i < 65536; i++)
+	{
+		xor_lookup[i].ref = -1;
+		xor_lookup[i].xor_val = -1;
+	}
+	for (i = 0; i < LEN_SHORT_ARR(xor_table); i++)
+	{
+		int idx_bits;
+		unsigned short xor_val = xor_table[i];
+		for (idx_bits = 0; idx_bits < 8; idx_bits++)
+		{
+			int start = xor_increment[idx_bits];
+			int end = xor_increment[idx_bits] + (1 << ((idx_bits + 1) << 1));
+			if (start <= i && i < end)
+			{
+				int idx_val = i - start;
+				xor_lookup[xor_val].ref = idx_bits;
+				xor_lookup[xor_val].xor_val = idx_val;
+				break;
+			}
+		}
+	}
 }
 
-int _can_xor(unsigned short diff)
-{
-    if (xor_lookup[diff].ref != -1 && xor_lookup[diff].xor_val != -1)
-        return 1;
-    else
-        return 0;
-}
+unsigned char xor_cost_lut[65536];
 
-xor_lut *_get_xor_bits(unsigned short diff)
-{
-    if (_can_xor(diff) == 0)
-        return NULL;
-    return &xor_lookup[diff];
-}
-
-cost_state r;
-
-cost_state cost_word(unsigned short word1, unsigned short word2)
-{
-    if (word1 == word2)
-    {
-        r.bits = 0;
-        r.state = "lz";
-        return r;
-    }
-    else
-    {
-        unsigned short diff = word1 ^ word2;
-        xor_lut* diff_loc = _get_xor_bits(diff);
-        if (diff_loc != NULL)
-        {
-            r.bits = 3 + ((diff_loc->ref + 1) << 1);
-            r.state = "xor";
-            return r;
-        }
-    }
-
-    r.bits = 16;
-    r.state = "raw";
-    return r;
-}
-
-int _get_offs_bit_count(unsigned short offset)
-{
-    if (offset <=64)
-        return 1+6;
-    else
-        return 1+11;
+void init_xor_costs() {
+	for (int i = 0; i < 65536; ++i) {
+		int ref = xor_lookup[i].ref;
+		xor_cost_lut[i] = (ref >= 0) ? (3 + ((ref + 1) << 1)) : DEFAULT_RAW_LUT_VALUE;
+	}
 }
 
 best_offset boff;
 
 best_offset _find_best_offset(unsigned short* block, unsigned int p_offs)
 {
-    unsigned int max_off = 2047;
-    unsigned int max_search;
-    unsigned short history_tmp[2052];
-    int off;
-    costs_type costs[2048];
-    boff.best_cost = 0xffff;
-    boff.best_off = 0;
+	unsigned int max_off = (BLOCK_SIZE-1);
+	unsigned int max_search;
+	int off;
+	boff.best_cost = 0xffff;
+	boff.best_off = 0;
 
-    max_search = MIN(history_len, max_off);
+	max_search = MIN(history_len, max_off);
 
-    memcpy(history_tmp, history, history_len*2);
-    memcpy(history_tmp+history_len, block, 4);
+	for (off = 1; off <= max_search; off++)
+	{
+		int cost = 0;
+		int i;
 
+		for (i = 0; i < 4; i++)
+		{
+			int a_len = history_len;
+			int a_idx = (a_len - off + i) & (BLOCK_SIZE-1);
+			unsigned short xor_v = history[a_idx] ^ block[i];
+			if (history[a_idx] != block[i])
+				cost += xor_cost_lut[xor_v];
+		}
 
-    for (off=1;off<=max_search;off++)
-    {
-        int cost = 0;
-        int i;
+		if (off != p_offs)
+			cost += 1+((off<=64)? STD_OFF_BITS : EXTD_OFF_BITS);
+		if (cost == 0)
+		{
+			boff.best_cost = 0;
+			boff.best_off = off;
+			return boff;
+		}
+		if (cost < boff.best_cost)
+		{
+			boff.best_cost = cost;
+			boff.best_off = off;
+		}
+	}
+	return boff;
+}
 
-        for (i =0; i<4; i++)
-        {
-            int a_len = history_len;
-            int a_idx = a_len - off + i;
-            unsigned short ref = history_tmp[a_idx];
-            unsigned short new = block[i];
-            cost_state c = cost_word(ref, new);
-            cost += c.bits;
-        }
+best_offset inline _find_best_cost(unsigned short* block, unsigned int p_offs)
+{
+	unsigned int max_off = (BLOCK_SIZE - 1);
+	unsigned int max_search;
+	int off;
+	boff.best_cost = 0xffff;
+	boff.best_off = 0;
 
-        if (off != p_offs)
-            cost += _get_offs_bit_count(off);
-        costs[off].off = off;
-        costs[off].cost = cost;
-    }
+	max_search = MIN(history_len, max_off);
 
-    for (off=1; off<=max_search; off++)
-    {
-        if (costs[off].cost < boff.best_cost)
-        {
-            boff.best_cost = costs[off].cost;
-            boff.best_off = costs[off].off;
-        }
-    }
-    return boff;
+	for (off = 1; off <= max_search; off++)
+	{
+		int cost = 0;
+		int i;
+
+		for (i = 0; i < 16; i++)
+		{
+			int a_len = history_len;
+			int a_idx = (a_len - off + i) & (BLOCK_SIZE - 1);
+			unsigned short xor_v = history[a_idx] ^ block[i];
+			if (history[a_idx] != block[i])
+				cost += xor_cost_lut[xor_v];
+		}
+
+		if (off != p_offs)
+			cost += 1 + ((off <= 64) ? STD_OFF_BITS : EXTD_OFF_BITS);
+		if (cost == 0)
+		{
+			boff.best_cost = 0;
+			boff.best_off = off;
+			return boff;
+		}
+		if (cost < boff.best_cost)
+		{
+			boff.best_cost = cost;
+			boff.best_off = off;
+		}
+	}
+	return boff;
 }
 
 unsigned char* encoded_bytes = NULL;
@@ -2919,11 +2916,11 @@ void _write_bits(unsigned int bits, int num_bits)
 	int byte_idx = encoded_bytes_len >> 3;
 	int bit_idx = encoded_bytes_len & 7;
 	int i;
-	for (i=0; i<num_bits; i++)
+	for (i = 0; i < num_bits; i++)
 	{
 		if (bit_idx == 0)
 			encoded_bytes[byte_idx] = 0;
-        if (bits & (1 << (num_bits-i-1)))
+		if (bits & (1 << (num_bits - i - 1)))
 			encoded_bytes[byte_idx] |= (1 << (7 - bit_idx));
 		bit_idx++;
 		if (bit_idx == 8)
@@ -2937,70 +2934,66 @@ void _write_bits(unsigned int bits, int num_bits)
 
 void _write_bit(unsigned char bit)
 {
-    _write_bits(bit, 1);
+	_write_bits(bit, 1);
 }
 
 #define INSERT_TO_DATA_BYTES(val) \
 { \
-    if (data_bytes == NULL) \
-        data_bytes = (unsigned short*)malloc(sizeof(unsigned short)); \
-    else \
-        data_bytes = (unsigned short*)realloc(data_bytes, sizeof(unsigned short)*(data_bytes_len+2)); \
     data_bytes[data_bytes_len] = val; \
     data_bytes_len++; \
 }
 
 void _write_macroblock(macroblock_cmd* cmd, int entries)
 {
-    int idx = 0;
-    while(idx < entries)
-    {
-        if (cmd[idx].cmd == "change_offset")
-        {
-            _write_bits(cmd[idx].val1, 1);
-            idx += 1;
-            if (cmd[idx-1].val1 == 1 && cmd[idx].cmd == "offset")
-            {
-                unsigned int is_large = cmd[idx].val1 > 64 ? 0 : 1;
-                _write_bits(is_large, 1);
-                if (cmd[idx].val1 > 64)
-                    _write_bits(cmd[idx].val1, 11);
-                else
-                    _write_bits(cmd[idx].val1-1, 6);
-                idx += 1;
-            }
-        }
-        else if (cmd[idx].cmd == "lz")
-        {
-            idx += 1;
-        }
-        else if (cmd[idx].cmd == "xor")
-        {
-            unsigned int idx_bits = cmd[idx].val1;
-            unsigned int xor_val = cmd[idx].val2;
-            _write_bits(idx_bits, 3);
-            _write_bits(xor_val, (idx_bits + 1) << 1);
-            idx += 1;
-        }
-        else if (cmd[idx].cmd == "raw")
-        {
-            unsigned int raw_val = 7;
-            _write_bits(raw_val, 3);
-            INSERT_TO_DATA_BYTES(cmd[idx].val1);
-            idx += 1;
-        }
-    }
+	int idx = 0;
+	while (idx < entries)
+	{
+		if (cmd[idx].cmd == CMD_CHANGE_OFFSET)
+		{
+			_write_bits(cmd[idx].val1, 1);
+			idx += 1;
+			if (cmd[idx - 1].val1 == 1 && cmd[idx].cmd == CMD_NEW_OFFSET)
+			{
+				unsigned int is_large = cmd[idx].val1 > 64 ? 0 : 1;
+				_write_bits(is_large, 1);
+				if (cmd[idx].val1 > 64)
+					_write_bits(cmd[idx].val1, EXTD_OFF_BITS);
+				else
+					_write_bits(cmd[idx].val1 - 1, STD_OFF_BITS);
+				idx += 1;
+			}
+		}
+		else if (cmd[idx].cmd == CMD_LZ)
+		{
+			idx += 1;
+		}
+		else if (cmd[idx].cmd == CMD_XOR)
+		{
+			unsigned int idx_bits = cmd[idx].val1;
+			unsigned int xor_val = cmd[idx].val2;
+			_write_bits(idx_bits, 3);
+			_write_bits(xor_val, (idx_bits + 1) << 1);
+			idx += 1;
+		}
+		else if (cmd[idx].cmd == CMD_RAW)
+		{
+			unsigned int raw_val = 7;
+			_write_bits(raw_val, 3);
+			INSERT_TO_DATA_BYTES(cmd[idx].val1);
+			idx += 1;
+		}
+	}
 }
 
-macroblock_cmd temp_encoded_cmd[32];
+macroblock_cmd temp_encoded_cmd[24];
 int temp_encoded_cmd_len = 0;
 unsigned short lz_bits = 0;
 
 void _add_macroblock_cmd(macroblock_cmd* cmd)
 {
-    temp_encoded_cmd[temp_encoded_cmd_len].cmd = cmd->cmd;
-    temp_encoded_cmd[temp_encoded_cmd_len].val1 = cmd->val1;
-    temp_encoded_cmd[temp_encoded_cmd_len].val2 = cmd->val2;
+	temp_encoded_cmd[temp_encoded_cmd_len].cmd = cmd->cmd;
+	temp_encoded_cmd[temp_encoded_cmd_len].val1 = cmd->val1;
+	temp_encoded_cmd[temp_encoded_cmd_len].val2 = cmd->val2;
 }
 
 #define INSERT_TO_TEMP_ENCODED_CMD(cmd_str, v1, v2) \
@@ -3013,264 +3006,257 @@ void _add_macroblock_cmd(macroblock_cmd* cmd)
     temp_encoded_cmd_len++; \
 }
 
-#define INSERT_TO_ENCODED_WORDS(cmd_str, v1, v2) \
-{ \
-    encoded_words[encoded_words_len].cmd = cmd_str; \
-    encoded_words[encoded_words_len].val1 = v1; \
-    encoded_words[encoded_words_len].val2 = v2; \
-    encoded_words_len++; \
-}
-
 #define INSERT_TO_HISTORY(val) \
 { \
-    if (history_len < 2048) { \
+    if (history_len < BLOCK_SIZE) { \
         history[history_len] = val; \
         history_len++; \
     } else { \
         int i; \
-        for (i = 0; i < 2047; i++) { \
+        for (i = 0; i < (BLOCK_SIZE-1); i++) { \
 			history[i] = history[i+1]; \
         } \
-        history[2047] = val; \
+        history[(BLOCK_SIZE-1)] = val; \
     } \
 }
 
 void _encode_macroblock(unsigned short* block, int offset, int is_new_offset, int curr_mbk_idx)
 {
-    macroblock_cmd encoded_words[32];
-    int encoded_words_len = 0;
-    int i;
-    for (i=0; i<4; i++)
-    {
-        int ref_idx = history_len - offset;
-        unsigned short ref = history[ref_idx];
-        unsigned short val = block[i];
-        cost_state c = cost_word(ref, val);
-        if (val==ref)
-        {
-            lz_bits |= (1<<(15 - (curr_mbk_idx<<2) - i));
-            INSERT_TO_ENCODED_WORDS("lz", 0, 0)
-        }
-        else
-        {
-            unsigned short diff = val ^ ref;
-            xor_lut* diff_loc = _get_xor_bits(diff);
-            if (diff_loc != NULL)
-                INSERT_TO_ENCODED_WORDS("xor", diff_loc->ref, diff_loc->xor_val)
-            else
-                INSERT_TO_ENCODED_WORDS("raw", val, 0)
-        }
-        INSERT_TO_HISTORY(val)
-    }
-    INSERT_TO_TEMP_ENCODED_CMD("change_offset", is_new_offset, 0)
-    if (is_new_offset)
-        INSERT_TO_TEMP_ENCODED_CMD("offset", offset, 0)
-    for (i=0; i<encoded_words_len; i++)
-    {
-        _add_macroblock_cmd(&encoded_words[i]);
-        temp_encoded_cmd_len++;
-    }
+	int i;
+	INSERT_TO_TEMP_ENCODED_CMD(CMD_CHANGE_OFFSET, is_new_offset, 0)
+	if (is_new_offset)
+		INSERT_TO_TEMP_ENCODED_CMD(CMD_NEW_OFFSET, offset, 0)
+	for (i = 0; i < 4; i++)
+	{
+		int ref_idx = (history_len - offset) & (BLOCK_SIZE - 1);
+		unsigned short ref = history[ref_idx];
+		unsigned short val = block[i];
+		if (val == ref)
+		{
+			lz_bits |= (1 << (15 - (curr_mbk_idx << 2) - i));
+			INSERT_TO_TEMP_ENCODED_CMD(CMD_LZ, 0, 0)
+		}
+		else
+		{
+			unsigned short diff = val ^ ref;
+			if (xor_cost_lut[diff] != DEFAULT_RAW_LUT_VALUE)
+				INSERT_TO_TEMP_ENCODED_CMD(CMD_XOR, xor_lookup[diff].ref, xor_lookup[diff].xor_val)
+			else
+				INSERT_TO_TEMP_ENCODED_CMD(CMD_RAW, val, 0)
+		}
+		INSERT_TO_HISTORY(val)
+	}
 }
 
 unsigned char* outp = NULL;
 unsigned int outp_size = 0;
-unsigned short block[16];
+unsigned short *block;
+
+int curr_block = 0;
+
+unsigned int tmp_c = 0;
+unsigned int tmp_d = 0;
+
 
 void wpk_pack(unsigned short* words, unsigned int num_words)
 {
-    unsigned int current_offset = 1;
-    unsigned int num_blocks = (num_words+15)>>4;
-    unsigned int best_off = 1;
-    int block_idx;
+	unsigned int current_offset = 1;
+	unsigned int num_blocks = (num_words + 15) >> 4;
+	unsigned int best_off = 1;
+	int block_idx;
+	int i;
 	history_len = 0;
-    for (block_idx=0; block_idx<num_blocks; block_idx++)
-    {
-        memcpy(block, &words[block_idx<<4], sizeof(unsigned short)*16);
-        if (block_idx == 0)
-        {
-            int i;
-            _write_bit(1);
-            _write_bit(0);
-            for (i=0; i<16; i++)
-            {
-                INSERT_TO_DATA_BYTES(block[i])
-                INSERT_TO_HISTORY(block[i])
-            }
-        }
-        else
-        {
-            unsigned int is_new;
-            unsigned int raw_cost;
-            int len_to_copy;
-            lz_bits = 0;
-            boff = _find_best_offset(block, current_offset);
-            is_new = boff.best_off != current_offset ? 1 : 0;
-            raw_cost = 16 * 4;
-            if (boff.best_cost < raw_cost)
-            {
-                unsigned short temp_data_bytes[16];
-                int data_idx = data_bytes_len;
-                int is_full_lz = 1;
-                int d;
-                if(temp_encoded_cmd_len)
-                    temp_encoded_cmd_len = 0;
-                for (d=0; d<4; d++)
-                {
-                    _encode_macroblock(&block[d<<2], boff.best_off, is_new, d);
-                    current_offset = boff.best_off;
-                    if (d!=3)
-                    {
-                        boff = _find_best_offset(&block[(d+1)<<2], current_offset);
-                        is_new = boff.best_off != current_offset ? 1 : 0;
-                    }
-                }
+	data_bytes_len = 0;
+	outp_size = 0;
+	encoded_bytes_len = 8; //reserve a byte
+	unsigned int chunks = (num_words + (BLOCK_SIZE-1)) / BLOCK_SIZE;
+	for (block_idx = 0; block_idx < num_blocks; block_idx++)
+	{
+		block = &words[block_idx << 4];
+		if (block_idx == 0)
+		{
+			_write_bit(1);
+			_write_bit(0);
+			for (i = 0; i < 16; i++)
+			{
+				INSERT_TO_DATA_BYTES(block[i])
+				INSERT_TO_HISTORY(block[i])
+			}
+		}
+		else
+		{
+			int len_to_copy;
+			int total_cost_per_bk = 0;
+			lz_bits = 0;
+			boff = _find_best_offset(block, current_offset);
+			if (boff.best_cost <= 64)
+			{
+				unsigned short temp_data_bytes[16];
+				int data_idx = data_bytes_len;
+				int is_full_lz = 1;
+				int d;
+				if (temp_encoded_cmd_len)
+					temp_encoded_cmd_len = 0;
+				for (d = 0; d < 4; d++)
+				{
+					_encode_macroblock(&block[d << 2], boff.best_off, (boff.best_off != current_offset ? 1 : 0), d);
+					current_offset = boff.best_off;
+					if (d < 3)
+						boff = _find_best_offset(&block[(d + 1) << 2], current_offset);
+				}
 
-                {
-                    int i;
-                    for (i=0; i<temp_encoded_cmd_len; i++)
-                    {
-                        if (temp_encoded_cmd[i].cmd == "change_offset")
-                        {
-                            if (temp_encoded_cmd[i].val1 == 1)
-                            {
-                                is_full_lz = 0;
-                                break;
-                            }
-                        }
-                        else if (temp_encoded_cmd[i].cmd == "xor" || temp_encoded_cmd[i].cmd == "raw")
-                        {
-                            is_full_lz = 0;
-                            break;
-                        }
-                    }
-                }
+				{
+					int i;
+					for (i = 0; i < temp_encoded_cmd_len; i++)
+					{
+						if (temp_encoded_cmd[i].cmd == CMD_CHANGE_OFFSET)
+						{
+							if (temp_encoded_cmd[i].val1 == 1)
+							{
+								is_full_lz = 0;
+								break;
+							}
+						}
+						else if (temp_encoded_cmd[i].cmd == CMD_XOR || temp_encoded_cmd[i].cmd == CMD_RAW)
+						{
+							is_full_lz = 0;
+							break;
+						}
+					}
+				}
 
-                {
-                    len_to_copy = data_bytes_len - data_idx;
-                    memcpy(temp_data_bytes, data_bytes + data_idx, sizeof(unsigned short)*len_to_copy);
-                    memset(data_bytes + data_idx, 0, sizeof(unsigned short)*len_to_copy);
-                    data_bytes_len = data_idx;
-                }
+				if (is_full_lz)
+				{
+					_write_bit(0);
+				}
+				else
+				{
+					_write_bit(1);
+					_write_bit(1);
+					INSERT_TO_DATA_BYTES(lz_bits)
+					_write_macroblock(temp_encoded_cmd, temp_encoded_cmd_len);
+				}
+			}
+			else
+			{
+				_write_bit(1);
+				_write_bit(0);
+				for (i = 0; i < 16; i++)
+				{
+					INSERT_TO_DATA_BYTES(block[i])
+					INSERT_TO_HISTORY(block[i])
+				}
+			}
+		}
+	}
+	{
+		int byte_idx;
+		int bits_len = (encoded_bytes_len >> 3) + ((encoded_bytes_len & 7) ? 1 : 0);
+		int data_len = (data_bytes_len << 1);
 
-                if (is_full_lz)
-                {
-                    _write_bit(0);
-                }
-                else
-                {
-                    _write_bit(1); 
-                    _write_bit(1);
-                    INSERT_TO_DATA_BYTES(lz_bits)
-                    {
-                        int j;
-                        for (j=0; j< len_to_copy; j++)
-                        {
-                            INSERT_TO_DATA_BYTES(temp_data_bytes[j])
-                        }
-                    }
-                    _write_macroblock(temp_encoded_cmd, temp_encoded_cmd_len);
-                }
-            }
-            else
-            {
-                _write_bit(1);
-                _write_bit(0);
-                int i;
-                for (i=0; i<16; i++)
-                {
-                    INSERT_TO_DATA_BYTES(block[i])
-                    INSERT_TO_HISTORY(block[i])
-                }
-            }
-        }
-    }
-    {
-        int byte_idx;
-        int bits_len = (encoded_bytes_len>>3)+((encoded_bytes_len&7)?1:0);
-        outp = (unsigned char*)malloc(9+bits_len+(data_bytes_len<<1));
-        *(unsigned int*)&outp[0] = bits_len;
-        *(unsigned int*)&outp[4] = data_bytes_len<<1;
-        outp[8] = 0;
-        for (byte_idx=9; byte_idx<9+bits_len; byte_idx++)
-        {
-            outp[byte_idx] = encoded_bytes[byte_idx-9];
-        }
-        outp_size = 9+bits_len;
-        for (byte_idx=outp_size; (byte_idx-outp_size) < (data_bytes_len<<1); byte_idx+=2)
-        {
-            outp[byte_idx] = data_bytes[(byte_idx-outp_size)>>1]&0xff;
-            outp[byte_idx+1] = data_bytes[((byte_idx-outp_size)>>1)]>>8;
-        }
-        outp_size += (data_bytes_len<<1);
-		free(data_bytes);
-		data_bytes = NULL;
-		data_bytes_len = 0;
-    }
+		if (bits_len % 4)
+			bits_len += (4 - (bits_len % 4));
+
+		if (data_len % 4)
+			data_len += (4 - (data_len % 4));
+
+		if ((bits_len+ (data_bytes_len << 1)) > (num_words << 1))
+		{
+			*encoded_bytes = 1;
+			memcpy(outp, encoded_bytes, 1);
+			memcpy(outp + 4, words, (num_words << 1));
+			tmp_c = 4;
+			tmp_d = (num_words<<1);
+			outp_size = 4 + (num_words << 1);
+		}
+		else
+		{
+			*encoded_bytes = 0;
+			memcpy(outp, encoded_bytes, bits_len);
+			memcpy(outp + bits_len, data_bytes, data_len);
+			tmp_c = bits_len;
+			tmp_d = data_len;
+			outp_size = bits_len + data_len;
+		}
+	}
 }
 
 int main(int argc, char* argv[])
 {
-    FILE* in;
-    FILE* out;
-    unsigned short* inp;
-    unsigned int inp_size;
-    if (argc<3)
-    {
-        printf("Usage: %s <IN> <OUT>\n", argv[0]);
-        return 1;
-    }
-    in = fopen(argv[1], "rb");
-    if (!in)
-    {
-        printf("Failed to open file\n");
-        return 1;
-    }
-    fseek(in, 0, SEEK_END);
-    inp_size = ftell(in);
-    printf("file size is %d\n", inp_size);
-    fseek(in, 0, SEEK_SET);
-    inp = (unsigned short*)calloc(2, (inp_size+1)>>1);
-    if (!inp)
-    {
-        printf("Failed allocing input!\n");
-    }
-    fread((unsigned char*)inp, 1, inp_size, in);
-    printf("read from file\n");
-    fclose(in);
-    inp_size = (inp_size+1)>>1;
-    build_xor_lut();
-    out = fopen(argv[2], "wb");
-    if (!out)
-    {
-        printf("Failed to open outfile\n");
-        return 1;
-    }
-    {
-        unsigned int sub_blocks = inp_size/2048;
-        int i;
-        for(i=0;i<sub_blocks;i++)
-        {
-            encoded_bytes = (unsigned char*)malloc(8192);
-            memset(encoded_bytes,0,8192);
-            printf("Encoding blk %d out of %d\n", i, sub_blocks);
-            wpk_pack(&inp[i*2048], 2048);
-            fwrite(outp, 1, outp_size, out);
-            free(outp);
-			outp_size = 0;
-            free(encoded_bytes);
-			encoded_bytes_len = 0;
-        }
-        if(inp_size%2048)
-        {
-            printf("Remainder exists, copy remainder as raw\n");
-            unsigned int a = 0, b = (inp_size%2048)<<1;
-            unsigned char c = 1;
-            fwrite(&a, 1, 4, out);
-            fwrite(&b, 1, 4, out);
-            fwrite(&c, 1, 1, out);
-            fwrite(&inp[i*2048], 1, b, out);
-        }
-    }
-    
-    free(xor_lookup);
+	FILE* in;
+	FILE* out;
+	unsigned short* inp;
+	unsigned int inp_size;
+	unsigned int magic = 'FKPW';
+	if (argc < 3)
+	{
+		printf("Usage: %s <IN> <OUT>\n", argv[0]);
+		return 1;
+	}
+	in = fopen(argv[1], "rb");
+	if (!in)
+	{
+		printf("Failed to open file\n");
+		return 1;
+	}
+	fseek(in, 0, SEEK_END);
+	inp_size = ftell(in);
+	printf("file size is %d\n", inp_size);
+	fseek(in, 0, SEEK_SET);
+	inp = (unsigned short*)calloc(2, ((inp_size + 1) >> 1) + 4);
+	if (!inp)
+	{
+		printf("Failed allocing input!\n");
+	}
+	fread((unsigned char*)inp, 1, inp_size, in);
+	printf("read from file\n");
+	fclose(in);
+	inp_size = (inp_size + 1) >> 1;
+	build_xor_lut();
+	init_xor_costs();
+	out = fopen(argv[2], "wb");
+	if (!out)
+	{
+		printf("Failed to open outfile\n");
+		return 1;
+	}
+	outp = (unsigned char*)malloc(8192);
+	if (!outp)
+		return 1;
+	encoded_bytes = (unsigned char*)malloc(8192);
+	if (!encoded_bytes)
+		return 1;
+	data_bytes = (unsigned short*)malloc(8192);
+	if (!data_bytes)
+		return 1;
+	{
+		unsigned int sub_blocks = (inp_size+(BLOCK_SIZE-1)) / BLOCK_SIZE;
+		unsigned int block_size = BLOCK_SIZE<<1;
+		unsigned int std_bits = STD_OFF_BITS;
+		unsigned int extd_bits = EXTD_OFF_BITS;
+		int i;
+		int m = inp_size;
+		int n = 0;
+		fwrite(&magic, 1, sizeof(magic), out);
+		inp_size<<=1;
+		fwrite(&inp_size, 1, sizeof(inp_size), out);
+		for (i = 0; i < sub_blocks; i++)
+		{
+			memset(encoded_bytes, 0, 8192);
+			memset(outp, 0, 8192);
+			memset(history, 0, (BLOCK_SIZE)<<1);
+			printf("\rEncoding blk %d out of %d", i+1, sub_blocks);
+			wpk_pack(&inp[i * BLOCK_SIZE], (m>=BLOCK_SIZE?BLOCK_SIZE:m));
+			fwrite(&tmp_c, 1, sizeof(tmp_c), out);
+			fwrite(&tmp_d, 1, sizeof(tmp_c), out);
+			fwrite(outp, 1, outp_size, out);
+			m -= BLOCK_SIZE;
+			curr_block++;
+			n += outp_size;
+		}
+	}	
+	free(outp);
+	free(encoded_bytes);
+	free(data_bytes);
+	fclose(out);
 }

@@ -2769,10 +2769,14 @@ void wpk_unpack(unsigned char* in, unsigned short* out, unsigned int out_size)
 
     unsigned short lz_bits;
 
-    cmd = in+9;
+	char is_raw;
+
+    cmd = in+8;
     data = (unsigned short*)(cmd+bits_size);
 
-    if (in[8]==1)
+	is_raw = *cmd++;
+
+    if (is_raw==1)
     {
         memcpy(out,data,data_size);
     }
@@ -2858,6 +2862,7 @@ void wpk_unpack(unsigned char* in, unsigned short* out, unsigned int out_size)
         }
     }
 }
+int dblock = 0;
 
 int main(int argc, char* argv[])
 {
@@ -2865,6 +2870,9 @@ int main(int argc, char* argv[])
     FILE* out;
     unsigned char* inp;
     unsigned int inp_size;
+	unsigned int magic;
+	int total_size;
+	unsigned int curr_block = 0;
     if (argc<3)
     {
         printf("Usage: %s <IN> <OUT>\n", argv[0]);
@@ -2880,14 +2888,19 @@ int main(int argc, char* argv[])
     inp_size = ftell(in);
     printf("file size is %d\n", inp_size);
     fseek(in, 0, SEEK_SET);
-    inp = (unsigned char*)calloc(1, inp_size);
+    inp = (unsigned char*)malloc(4108);
     if (!inp)
     {
         printf("Failed allocing input!\n");
     }
-    fread((unsigned char*)inp, 1, inp_size, in);
-    printf("read from file\n");
-    fclose(in);
+	fread(&magic, sizeof(magic), 1, in);
+	if (magic != 'FKPW')
+	{
+		printf("not WPK\n");
+		return 1;
+	}
+	fread(&total_size, sizeof(total_size), 1, in);
+    printf("read from file, total dec size:%d\n", total_size);
     out = fopen(argv[2], "wb");
     if (!out)
     {
@@ -2895,22 +2908,24 @@ int main(int argc, char* argv[])
         return 1;
     }
     {
-        int offs = 0;
-        int dblock = 0;
-        unsigned char* curr_in = inp;
-        while (offs<inp_size)
+        while (total_size>0)
         {
-            unsigned short block[2048];
-            unsigned int bits_size = *(unsigned int*)&curr_in[0];
-            unsigned int data_size = *(unsigned int*)&curr_in[4];
-            memset(block,0,2048);
-            printf("decode block %d at %d\n", dblock, offs);
-            wpk_unpack(curr_in, block, 2048);
-            fwrite(block, 1, 4096, out);
-            curr_in += 9 + bits_size + data_size;
-            offs += 9 + bits_size + data_size;
+			unsigned int size_c;
+			unsigned int size_d;
+			unsigned int curr_off;
+			unsigned short block[2048];
+			curr_off = ftell(in);
+			fread(&size_c, sizeof(size_c), 1, in);
+			fread(&size_d, sizeof(size_d), 1, in);
+			fseek(in, curr_off, SEEK_SET);
+			fread(inp, 1, size_c+size_d+8, in);
+            printf("\rdecode block %d", dblock+1);
+            wpk_unpack(inp, block, (total_size>4096)?2048:(total_size>>1));
+            fwrite(block, 1, (total_size>4096)?4096:total_size, out);
             dblock++;
+			total_size-=4096;
         }
     }
+	fclose(in);
     fclose(out);
 }
